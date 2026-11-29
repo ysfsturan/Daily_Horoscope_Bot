@@ -2,8 +2,8 @@ name: Daily Horoscope Bot
 
 on:
   schedule:
-    # UTC 06:00 = Türkiye saatiyle 09:00 (10:00 için '0 7 * * *' kullanabilirsiniz)
-    - cron: '0 6 * * *'
+    # UTC 07:03 = Türkiye saatiyle 10:03 (:00 saat başı GitHub Actions kuyruk gecikmesinden kaçınmak için)
+    - cron: '3 7 * * *'
 
   workflow_dispatch:
     inputs:

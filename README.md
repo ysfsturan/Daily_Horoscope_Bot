@@ -24,7 +24,7 @@
 - **🤖 Self-Healing Gemini Flash Discovery:** Queries the Gemini API for active `generateContent` Flash models (e.g., `gemini-3-flash-preview` / `gemini-2.5-flash`) with secure `x-goog-api-key` headers, retries, and an offline astronomical fallback if the AI endpoint is busy.
 - **📍 All 81 Turkish Provinces + Custom Lat/Lon:** Full Turkish character folding (`İstanbul`, `Şanlıurfa`, `Afyonkarahisar`, `Mersin/İçel`, etc.) plus optional `BIRTH_LAT` / `BIRTH_LON`.
 - **🕹️ Multi-Mode & Interactive Telegram Commands:** Supports `daily`, `weekly`, `monthly`, `natal`, `moon`, `compatibility`, and interactive `/burc`, `/harita`, `/ay`, `/retro`, `/haftalik`, `/uyum <Sign>` commands.
-- **☁️ 100% Cloud Automated:** Runs automatically every morning at **09:00 TR (`06:00 UTC`)** via GitHub Actions with IPv4-hardened Telegram delivery and HTML tag-safe message splitting.
+- **☁️ 100% Cloud Automated:** Runs automatically every morning around **10:00 TR (`3 7 * * *` / `07:03 UTC`, off-minute to avoid `:00` Actions queue delays)** via GitHub Actions with IPv4-hardened Telegram delivery and HTML tag-safe message splitting.
 
 ---
 
@@ -90,7 +90,7 @@ All **8 original Secrets remain 100% compatible**:
 
 > **İsteğe Bağlı Ek Ayarlar (`Variables`):** `GEMINI_MODEL`, `LANGUAGE` (`tr`/`en`), `TONE` (`dengeli`/`motive`/`mistik`/`kisa`), `SHOW_CHART_SUMMARY` (`true`/`false`), `BIRTH_LAT`, `BIRTH_LON`, `TIMEZONE`, `PARTNER_SIGN`.
 
-4. **Actions** sekmesine girin, iş akışlarını aktif edin. Bot her sabah **Türkiye saatiyle 09:00'da** (`0 6 * * *` UTC) otomatik çalışır.
+4. **Actions** sekmesine girin, iş akışlarını aktif edin. Bot her sabah **Türkiye saatiyle ~10:00'da** (`3 7 * * *` / `07:03 UTC`, GitHub Actions `:00` kuyruk yoğunluğundan kaçınmak için 07:03 UTC) otomatik çalışır.
 5. **İstediğiniz An Test Etme:** **Actions → Daily Horoscope Bot → Run workflow** menüsünden `daily`, `weekly`, `monthly`, `natal`, `moon`, `compatibility`, `chart_only` veya `commands` kipini seçip hemen çalıştırabilirsiniz.
 
 ---
@@ -128,6 +128,12 @@ Hata bildirimi veya özellik önerisi için **[Issues](https://github.com/ysfstu
 ## ⚠️ Yasal Uyarı / Disclaimer
 
 Bu bot, VSOP87 astronomik gökyüzü hesaplamaları ve yapay zeka modelleri kullanarak içerik üretmektedir. Üretilen içerikler yatırım, sağlık veya hukuk tavsiyesi niteliği taşımaz; bilgi, eğlence ve kişisel motivasyon amaçlıdır.
+
+---
+
+## 📄 Lisans / License
+
+Bu proje [GNU GPLv3](LICENSE) lisansı ile sunulmaktadır.
 
 ---
 
