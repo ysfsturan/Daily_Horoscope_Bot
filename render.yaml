@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: daily-horoscope-bot
+    runtime: python
+    region: frankfurt
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --serve
+    healthCheckPath: /health
+    envVars:
+      - key: CRON_SECRET
+        generateValue: true
+      - key: BOT_TOKEN
+        sync: false
+      - key: CHAT_ID
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: USER_NAME
+        sync: false
+      - key: BIRTH_DATE
+        sync: false
+      - key: BIRTH_TIME
+        sync: false
+      - key: BIRTH_CITY
+        sync: false
+      - key: USER_GOAL
+        sync: false
+      - key: LANGUAGE
+        value: tr
+      - key: TONE
+        value: dengeli
+      - key: TIMEZONE
+        value: Europe/Istanbul
+      - key: SHOW_CHART_SUMMARY
+        value: "true"
+      - key: SHOW_FOOTER
+        value: "true"
+      - key: ENABLE_TELEGRAM_WEBHOOK
+        value: "true"

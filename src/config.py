@@ -17,6 +17,7 @@ except ImportError:  # pragma: no cover
 
 
 LINKEDIN_URL = "https://www.linkedin.com/in/yusufsamituran"
+_WEBHOOK_SECRET_RE = re.compile(r"^[A-Za-z0-9_-]{1,256}$")
 
 
 class ConfigError(Exception):
@@ -105,6 +106,10 @@ class Config:
     show_chart_summary: bool = True
     show_footer: bool = True
     partner_sign: Optional[str] = None
+    cron_secret: Optional[str] = None
+    webhook_url: Optional[str] = None
+    telegram_webhook_secret: Optional[str] = None
+    enable_telegram_webhook: bool = True
 
 
 def load_config(
@@ -171,6 +176,23 @@ def load_config(
     )
     show_footer = _parse_bool(os.getenv("SHOW_FOOTER"), True, "SHOW_FOOTER")
     partner_sign = (os.getenv("PARTNER_SIGN") or "").strip() or None
+    cron_secret = (os.getenv("CRON_SECRET") or "").strip() or None
+    raw_webhook_url = (
+        (os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or "")
+        .strip()
+        .rstrip("/")
+        or None
+    )
+    telegram_webhook_secret = (os.getenv("TELEGRAM_WEBHOOK_SECRET") or "").strip() or None
+    if telegram_webhook_secret is not None and not _WEBHOOK_SECRET_RE.fullmatch(
+        telegram_webhook_secret
+    ):
+        raise ConfigError(
+            "TELEGRAM_WEBHOOK_SECRET 1-256 karakter ve yalnızca [A-Za-z0-9_-] içermelidir."
+        )
+    enable_telegram_webhook = _parse_bool(
+        os.getenv("ENABLE_TELEGRAM_WEBHOOK"), True, "ENABLE_TELEGRAM_WEBHOOK"
+    )
 
     return Config(
         bot_token=bot_token,
@@ -190,4 +212,8 @@ def load_config(
         show_chart_summary=show_chart_summary,
         show_footer=show_footer,
         partner_sign=partner_sign,
+        cron_secret=cron_secret,
+        webhook_url=raw_webhook_url,
+        telegram_webhook_secret=telegram_webhook_secret,
+        enable_telegram_webhook=enable_telegram_webhook,
     )

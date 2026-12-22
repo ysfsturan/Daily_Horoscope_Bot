@@ -365,3 +365,44 @@ class TelegramClient:
             return resp.status_code == 200
         except Exception:
             return False
+
+    def set_webhook(
+        self,
+        url: str,
+        *,
+        secret_token: Optional[str] = None,
+        allowed_updates: Optional[list[str]] = None,
+        drop_pending_updates: bool = False,
+    ) -> bool:
+        payload: dict[str, Any] = {
+            "url": url,
+            "allowed_updates": allowed_updates if allowed_updates is not None else ["message"],
+            "drop_pending_updates": bool(drop_pending_updates),
+        }
+        if secret_token:
+            payload["secret_token"] = secret_token
+        try:
+            resp = self._post_with_retry("setWebhook", payload)
+            if resp.status_code != 200:
+                logger.warning("Telegram setWebhook başarısız (HTTP %d).", resp.status_code)
+                return False
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception as exc:
+            logger.warning("Telegram setWebhook hatası: %s", type(exc).__name__)
+            return False
+
+    def delete_webhook(self, *, drop_pending_updates: bool = False) -> bool:
+        payload: dict[str, Any] = {
+            "drop_pending_updates": bool(drop_pending_updates),
+        }
+        try:
+            resp = self._post_with_retry("deleteWebhook", payload)
+            if resp.status_code != 200:
+                logger.warning("Telegram deleteWebhook başarısız (HTTP %d).", resp.status_code)
+                return False
+            data = resp.json()
+            return bool(data.get("ok"))
+        except Exception as exc:
+            logger.warning("Telegram deleteWebhook hatası: %s", type(exc).__name__)
+            return False

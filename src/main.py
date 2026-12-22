@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import logging
+import os
 import re
 import sys
 import time
@@ -156,6 +157,27 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Telegram komutlarını sürekli (VPS/Docker) dinler.",
     )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Render Web Service için HTTP sunucusunu başlatır (/health, /trigger, /telegram/webhook).",
+    )
+    parser.add_argument(
+        "--host",
+        default="0.0.0.0",
+        help="HTTP sunucusunun dinleyeceği adres (varsayılan: 0.0.0.0).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP sunucu portu (varsayılan: PORT ortam değişkeni veya 10000).",
+    )
+    parser.add_argument(
+        "--no-register-webhook",
+        action="store_true",
+        help="--serve açılışında Telegram webhook ve komut menüsü kaydını atlar.",
+    )
     return parser.parse_args(argv)
 
 
@@ -172,6 +194,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 1
 
     try:
+        if args.serve:
+            raw_port = str(args.port) if args.port is not None else os.getenv("PORT", "10000")
+            try:
+                port = int(str(raw_port).strip())
+            except ValueError as exc:
+                raise ConfigError(f"Geçersiz PORT değeri: {raw_port!r}") from exc
+            if not (1 <= port <= 65535):
+                raise ConfigError(f"PORT [1, 65535] aralığında olmalıdır: {port}")
+            from .web import run_web_server
+
+            return run_web_server(
+                config,
+                host=args.host,
+                port=port,
+                register_webhook=not args.no_register_webhook,
+            )
         if args.listen:
             return run_listen_loop(config)
         if args.commands:

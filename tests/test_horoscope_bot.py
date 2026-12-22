@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import threading
 import unittest
 from datetime import date, datetime, time, timezone
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
+
+import httpx
 
 from src.astrology import (
     build_astro_report,
@@ -15,7 +18,12 @@ from src.astrology import (
     resolve_coordinates,
     to_astro_time,
 )
-from src.bot_commands import handle_command, parse_bot_command, process_telegram_commands
+from src.bot_commands import (
+    handle_command,
+    parse_bot_command,
+    process_telegram_commands,
+    process_telegram_update,
+)
 from src.config import Config, ConfigError, load_config, parse_birth_date
 from src.gemini_client import (
     build_horoscope_prompt,
@@ -30,6 +38,12 @@ from src.telegram_client import (
     format_moon_report,
     sanitize_telegram_html,
     split_telegram_message,
+)
+from src.web import (
+    build_webhook_endpoint_url,
+    create_http_server,
+    get_effective_webhook_secret,
+    register_telegram_webhook,
 )
 
 
@@ -241,6 +255,317 @@ class TelegramAndCommandTests(unittest.TestCase):
         with patch.dict(os.environ, {"BIRTH_DATE": "2000-09-26", "BIRTH_CITY": "Kastamonu"}, clear=False):
             code = cli_main(["--chart-only"])
         self.assertEqual(code, 0)
+
+
+class RenderWebServerTests(unittest.TestCase):
+    def test_web_config_loading_and_validation(self) -> None:
+        base_env = {
+            "BOT_TOKEN": "123:TOKEN",
+            "CHAT_ID": "111222",
+            "GEMINI_API_KEY": "AIzaSecret",
+            "CRON_SECRET": "super-secret",
+            "RENDER_EXTERNAL_URL": "https://bot.onrender.com/",
+            "ENABLE_TELEGRAM_WEBHOOK": "false",
+        }
+        with patch("src.config.load_dotenv", None), patch.dict(os.environ, base_env, clear=True):
+            cfg = load_config()
+        self.assertEqual(cfg.cron_secret, "super-secret")
+        self.assertEqual(cfg.webhook_url, "https://bot.onrender.com")
+        self.assertFalse(cfg.enable_telegram_webhook)
+
+        override_env = {
+            **base_env,
+            "WEBHOOK_URL": "https://custom.example.com/",
+            "TELEGRAM_WEBHOOK_SECRET": "valid_Secret-123",
+        }
+        with patch("src.config.load_dotenv", None), patch.dict(os.environ, override_env, clear=True):
+            cfg_override = load_config()
+        self.assertEqual(cfg_override.webhook_url, "https://custom.example.com")
+        self.assertEqual(cfg_override.telegram_webhook_secret, "valid_Secret-123")
+
+        bad_secret_env = {**base_env, "TELEGRAM_WEBHOOK_SECRET": "invalid secret!"}
+        with patch("src.config.load_dotenv", None), patch.dict(os.environ, bad_secret_env, clear=True):
+            with self.assertRaises(ConfigError):
+                load_config()
+
+    def test_telegram_webhook_client_methods_and_single_update(self) -> None:
+        tg = TelegramClient("123:BOT", ["12345"])
+        ok_resp = MagicMock(status_code=200)
+        ok_resp.json.return_value = {"ok": True}
+        with patch.object(tg, "_post_with_retry", return_value=ok_resp) as mock_post:
+            self.assertTrue(
+                tg.set_webhook(
+                    "https://bot.onrender.com/telegram/webhook",
+                    secret_token="sec_123",
+                    allowed_updates=["message"],
+                    drop_pending_updates=True,
+                )
+            )
+            self.assertEqual(mock_post.call_args.args[0], "setWebhook")
+            self.assertEqual(
+                mock_post.call_args.args[1],
+                {
+                    "url": "https://bot.onrender.com/telegram/webhook",
+                    "allowed_updates": ["message"],
+                    "drop_pending_updates": True,
+                    "secret_token": "sec_123",
+                },
+            )
+            self.assertTrue(tg.delete_webhook(drop_pending_updates=True))
+            self.assertEqual(mock_post.call_args.args[0], "deleteWebhook")
+            self.assertEqual(mock_post.call_args.args[1], {"drop_pending_updates": True})
+
+        cfg = Config(bot_token="123:BOT", chat_ids=["12345"], gemini_api_key="AIzaTest")
+        mock_client = MagicMock(spec=TelegramClient)
+        unauth_update = {"update_id": 1, "message": {"chat": {"id": 99999}, "text": "/yardim"}}
+        auth_update = {"update_id": 2, "message": {"chat": {"id": 12345}, "text": "/yardim"}}
+        self.assertFalse(process_telegram_update(unauth_update, cfg, client=mock_client))
+        self.assertTrue(process_telegram_update(auth_update, cfg, client=mock_client))
+        mock_client.send_message.assert_called_once()
+        self.assertEqual(mock_client.send_message.call_args.kwargs["chat_ids_override"], ["12345"])
+
+    def test_register_telegram_webhook_https_guard(self) -> None:
+        self.assertEqual(
+            build_webhook_endpoint_url("https://bot.onrender.com/"),
+            "https://bot.onrender.com/telegram/webhook",
+        )
+        self.assertEqual(
+            build_webhook_endpoint_url("https://bot.onrender.com/telegram/webhook"),
+            "https://bot.onrender.com/telegram/webhook",
+        )
+
+        mock_tg = MagicMock(spec=TelegramClient)
+        mock_tg.set_webhook.return_value = True
+        http_cfg = Config(
+            bot_token="123:BOT",
+            chat_ids=["12345"],
+            webhook_url="http://localhost:10000",
+            enable_telegram_webhook=True,
+        )
+        self.assertFalse(register_telegram_webhook(http_cfg, client_factory=lambda: mock_tg))
+        mock_tg.set_webhook.assert_not_called()
+
+        https_cfg = Config(
+            bot_token="123:BOT",
+            chat_ids=["12345"],
+            webhook_url="https://bot.onrender.com",
+            enable_telegram_webhook=True,
+        )
+        self.assertTrue(register_telegram_webhook(https_cfg, client_factory=lambda: mock_tg))
+        mock_tg.set_my_commands.assert_called_once()
+        mock_tg.set_webhook.assert_called_once()
+        expected_secret = get_effective_webhook_secret(https_cfg)
+        self.assertTrue(bool(expected_secret))
+        self.assertEqual(
+            mock_tg.set_webhook.call_args.args[0],
+            "https://bot.onrender.com/telegram/webhook",
+        )
+        self.assertEqual(
+            mock_tg.set_webhook.call_args.kwargs["secret_token"],
+            expected_secret,
+        )
+
+    def test_http_server_health_trigger_and_webhook_endpoints(self) -> None:
+        # CRON_SECRET tanımlı değilken /trigger 503 dönmeli
+        unconf_cfg = Config(
+            bot_token="123:BOT",
+            chat_ids=["12345"],
+            gemini_api_key="AIzaTest",
+            cron_secret=None,
+        )
+        unconf_server = create_http_server(unconf_cfg, host="127.0.0.1", port=0)
+        unconf_port = unconf_server.server_address[1]
+        unconf_thread = threading.Thread(target=unconf_server.serve_forever, daemon=True)
+        unconf_thread.start()
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                r503 = client.post(f"http://127.0.0.1:{unconf_port}/trigger")
+                self.assertEqual(r503.status_code, 503)
+        finally:
+            unconf_server.shutdown()
+            unconf_server.server_close()
+            unconf_thread.join(timeout=5.0)
+
+        # Ana sunucu testi: /health, /trigger (auth, async, dedup, force, in-flight), /telegram/webhook, 404
+        cfg = Config(
+            bot_token="123:BOT",
+            chat_ids=["12345"],
+            gemini_api_key="AIzaTest",
+            cron_secret="cron-secret-xyz",
+            webhook_url="https://bot.onrender.com",
+            enable_telegram_webhook=True,
+        )
+        run_calls: list[tuple[str, str | None, bool]] = []
+        run_calls_lock = threading.Lock()
+        block_event = threading.Event()
+        started_event = threading.Event()
+        block_flag = {"active": False}
+
+        def fake_run_once(_cfg: Config, *, mode: str = "daily", partner_sign: str | None = None, dry_run: bool = False) -> int:
+            with run_calls_lock:
+                run_calls.append((mode, partner_sign, dry_run))
+            if block_flag["active"]:
+                started_event.set()
+                block_event.wait(timeout=5.0)
+            return 0
+
+        webhook_calls: list[int] = []
+        webhook_lock = threading.Lock()
+
+        def fake_update_handler(payload: dict, _cfg: Config) -> bool:
+            with webhook_lock:
+                webhook_calls.append(payload["update_id"])
+            return True
+
+        fixed_now = lambda tz: datetime(2026, 12, 22, 10, 0, tzinfo=tz)
+        server = create_http_server(
+            cfg,
+            host="127.0.0.1",
+            port=0,
+            run_once_fn=fake_run_once,
+            update_handler_fn=fake_update_handler,
+            now_fn=fixed_now,
+        )
+        port = server.server_address[1]
+        base = f"http://127.0.0.1:{port}"
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with httpx.Client(timeout=5.0) as client:
+                # /health ve / (GET & HEAD)
+                r_root = client.get(f"{base}/")
+                r_health = client.get(f"{base}/health")
+                r_head = client.head(f"{base}/health")
+                self.assertEqual(r_root.status_code, 200)
+                self.assertEqual(r_health.status_code, 200)
+                self.assertEqual(r_head.status_code, 200)
+                self.assertEqual(r_health.json()["status"], "ok")
+                self.assertNotIn("cron-secret-xyz", r_health.text)
+                self.assertNotIn("123:BOT", r_health.text)
+
+                # Yetkisiz ve geçersiz /trigger çağrıları
+                self.assertEqual(client.post(f"{base}/trigger").status_code, 401)
+                self.assertEqual(
+                    client.post(f"{base}/trigger", headers={"X-Cron-Secret": "wrong"}).status_code,
+                    401,
+                )
+                self.assertEqual(
+                    client.post(
+                        f"{base}/trigger?mode=bogus",
+                        headers={"X-Cron-Secret": "cron-secret-xyz"},
+                    ).status_code,
+                    400,
+                )
+
+                # Async 202 + aynı gün tekrar 200 already_sent_today + force=true&sync=true
+                r_async = client.post(f"{base}/trigger", headers={"X-Cron-Secret": "cron-secret-xyz"})
+                self.assertEqual(r_async.status_code, 202)
+                self.assertEqual(r_async.json()["status"], "accepted")
+                server.coordinator.wait_all(timeout=5.0)
+                self.assertEqual(len(run_calls), 1)
+
+                r_dup_day = client.post(f"{base}/trigger", headers={"X-Cron-Secret": "cron-secret-xyz"})
+                self.assertEqual(r_dup_day.status_code, 200)
+                self.assertEqual(r_dup_day.json()["status"], "already_sent_today")
+                self.assertEqual(len(run_calls), 1)
+
+                r_force = client.post(
+                    f"{base}/trigger?force=true&sync=true",
+                    headers={"X-Cron-Secret": "cron-secret-xyz"},
+                )
+                self.assertEqual(r_force.status_code, 200)
+                self.assertEqual(r_force.json()["status"], "completed")
+                self.assertEqual(len(run_calls), 2)
+
+                # GET ?secret=... ve Authorization: Bearer ...
+                r_get_dry = client.get(f"{base}/trigger?secret=cron-secret-xyz&mode=weekly&dry_run=true&sync=true")
+                self.assertEqual(r_get_dry.status_code, 200)
+                self.assertEqual(run_calls[-1], ("weekly", None, True))
+
+                r_bearer = client.post(
+                    f"{base}/trigger?mode=compatibility&partner=Boğa&dry_run=true&sync=true",
+                    headers={"Authorization": "Bearer cron-secret-xyz"},
+                )
+                self.assertEqual(r_bearer.status_code, 200)
+                self.assertEqual(run_calls[-1], ("compatibility", "Boğa", True))
+
+                # Eşzamanlı in-flight kilidi testi
+                block_flag["active"] = True
+                block_event.clear()
+                started_event.clear()
+                r_first = client.post(
+                    f"{base}/trigger?mode=monthly&dry_run=true",
+                    headers={"X-Cron-Secret": "cron-secret-xyz"},
+                )
+                self.assertEqual(r_first.status_code, 202)
+                self.assertEqual(r_first.json()["status"], "accepted")
+                self.assertTrue(started_event.wait(timeout=3.0))
+
+                r_second = client.post(
+                    f"{base}/trigger?mode=monthly&dry_run=true",
+                    headers={"X-Cron-Secret": "cron-secret-xyz"},
+                )
+                self.assertEqual(r_second.status_code, 202)
+                self.assertEqual(r_second.json()["status"], "already_running")
+
+                block_event.set()
+                server.coordinator.wait_all(timeout=5.0)
+                block_flag["active"] = False
+                self.assertEqual(sum(1 for m, _, _ in run_calls if m == "monthly"), 1)
+
+                # /telegram/webhook doğrulama, geçersiz JSON ve update_id dedup
+                wh_secret = get_effective_webhook_secret(cfg)
+                self.assertEqual(
+                    client.post(f"{base}/telegram/webhook", json={"update_id": 10}).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.post(
+                        f"{base}/telegram/webhook",
+                        headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
+                        json={"update_id": 10},
+                    ).status_code,
+                    403,
+                )
+                self.assertEqual(
+                    client.post(
+                        f"{base}/telegram/webhook",
+                        headers={
+                            "X-Telegram-Bot-Api-Secret-Token": wh_secret,
+                            "Content-Type": "application/json",
+                        },
+                        content="{bad json",
+                    ).status_code,
+                    400,
+                )
+
+                wh_payload = {"update_id": 77, "message": {"chat": {"id": 12345}, "text": "/ay"}}
+                r_wh1 = client.post(
+                    f"{base}/telegram/webhook",
+                    headers={"X-Telegram-Bot-Api-Secret-Token": wh_secret},
+                    json=wh_payload,
+                )
+                self.assertEqual(r_wh1.status_code, 200)
+                self.assertEqual(r_wh1.json(), {"ok": True})
+                server.coordinator.wait_all(timeout=5.0)
+                self.assertEqual(webhook_calls, [77])
+
+                r_wh2 = client.post(
+                    f"{base}/telegram/webhook",
+                    headers={"X-Telegram-Bot-Api-Secret-Token": wh_secret},
+                    json=wh_payload,
+                )
+                self.assertEqual(r_wh2.status_code, 200)
+                self.assertEqual(r_wh2.json(), {"ok": True, "duplicate": True})
+                server.coordinator.wait_all(timeout=5.0)
+                self.assertEqual(webhook_calls, [77])
+
+                # Bilinmeyen yol 404
+                self.assertEqual(client.get(f"{base}/unknown").status_code, 404)
+        finally:
+            server.shutdown()
+            server.server_close()
+            srv_thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":

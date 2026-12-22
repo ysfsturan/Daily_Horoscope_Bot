@@ -119,6 +119,48 @@ def handle_command(
     )
 
 
+def process_telegram_update(
+    update: dict[str, Any],
+    config: Config,
+    *,
+    client: Optional[TelegramClient] = None,
+    client_factory: Optional[Callable[[], TelegramClient]] = None,
+) -> bool:
+    """Tek bir Telegram update nesnesini doğrular ve yetkili /komut ise yanıtlar."""
+    if not config.bot_token or not config.chat_ids or not isinstance(update, dict):
+        return False
+
+    msg = update.get("message")
+    if not isinstance(msg, dict):
+        return False
+
+    allowed_ids = {str(cid).strip() for cid in config.chat_ids if str(cid).strip()}
+    chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+    if not chat_id or chat_id not in allowed_ids:
+        return False
+
+    command, args = parse_bot_command(str(msg.get("text") or ""))
+    if not command:
+        return False
+
+    reply = handle_command(command, args, config)
+    tg = (
+        client
+        if client is not None
+        else (
+            client_factory()
+            if client_factory is not None
+            else TelegramClient(config.bot_token, config.chat_ids)
+        )
+    )
+    try:
+        tg.send_message(reply, chat_ids_override=[chat_id])
+        return True
+    except Exception as exc:
+        logger.warning("Komut yanıtı gönderilemedi: %s", exc)
+        return False
+
+
 def process_telegram_commands(
     config: Config,
     *,
@@ -139,7 +181,6 @@ def process_telegram_commands(
     if register_menu:
         tg.set_my_commands(BOT_COMMANDS_MENU)
 
-    allowed_ids = {str(cid).strip() for cid in config.chat_ids if str(cid).strip()}
     offset = (last_update_id + 1) if isinstance(last_update_id, int) else None
     updates = tg.get_updates(offset=offset, timeout_seconds=poll_timeout)
     if not updates:
@@ -151,22 +192,7 @@ def process_telegram_commands(
         uid = upd.get("update_id")
         if isinstance(uid, int) and (max_id is None or uid > max_id):
             max_id = uid
-        msg = upd.get("message")
-        if not isinstance(msg, dict):
-            continue
-        chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
-        if not chat_id or chat_id not in allowed_ids:
-            continue
-
-        command, args = parse_bot_command(str(msg.get("text") or ""))
-        if not command:
-            continue
-
-        reply = handle_command(command, args, config)
-        try:
-            tg.send_message(reply, chat_ids_override=[chat_id])
+        if process_telegram_update(upd, config, client=tg):
             handled += 1
-        except Exception as exc:
-            logger.warning("Komut yanıtı gönderilemedi: %s", exc)
 
     return handled, max_id

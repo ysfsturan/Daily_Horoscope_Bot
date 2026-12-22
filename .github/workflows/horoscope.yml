@@ -1,10 +1,8 @@
 name: Daily Horoscope Bot
 
 on:
-  schedule:
-    # UTC 07:03 = Türkiye saatiyle 10:03 (:00 saat başı GitHub Actions kuyruk gecikmesinden kaçınmak için)
-    - cron: '3 7 * * *'
-
+  # Otomatik günlük gönderim Render Web Service + cron-job.org üzerine taşındı.
+  # Çift mesaj gönderimini önlemek için schedule tetikleyicisi kaldırıldı; yalnızca manuel çalıştırma aktiftir.
   workflow_dispatch:
     inputs:
       mode:
