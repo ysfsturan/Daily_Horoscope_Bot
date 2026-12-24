@@ -78,6 +78,35 @@ def parse_birth_time(raw: Optional[str]) -> time:
         raise ConfigError(f"BIRTH_TIME geçersiz saat değeri: {text!r}") from exc
 
 
+def parse_schedule_time(raw: Optional[str]) -> Optional[time]:
+    """DAILY_SCHEDULE_TIME değerini ('SS:DD' veya 'off') çözümler; boşsa 10:00 döner."""
+    if raw is None or raw.strip() == "":
+        return time(10, 0)
+    norm = (
+        raw.strip()
+        .replace("ı", "i")
+        .replace("İ", "i")
+        .lower()
+    )
+    if norm in {"off", "none", "false", "disabled", "0", "hayir"}:
+        return None
+    time_text = raw.strip().replace(".", ":")
+    match = re.fullmatch(r"(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?", time_text)
+    if not match:
+        raise ConfigError(
+            f"DAILY_SCHEDULE_TIME 'SS:DD' biçiminde veya 'off' olmalıdır: {raw!r}"
+        )
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    second = int(match.group(3) or "0")
+    try:
+        return time(hour=hour, minute=minute, second=second)
+    except ValueError as exc:
+        raise ConfigError(
+            f"DAILY_SCHEDULE_TIME 'SS:DD' biçiminde veya 'off' olmalıdır: {raw!r}"
+        ) from exc
+
+
 def parse_chat_ids(raw: Optional[str]) -> list[str]:
     """Virgül, noktalı virgül veya yeni satırla ayrılmış Telegram Chat ID listesini ayırır."""
     if not raw or not raw.strip():
@@ -110,6 +139,7 @@ class Config:
     webhook_url: Optional[str] = None
     telegram_webhook_secret: Optional[str] = None
     enable_telegram_webhook: bool = True
+    daily_schedule_time: Optional[time] = field(default_factory=lambda: time(10, 0))
 
 
 def load_config(
@@ -193,6 +223,7 @@ def load_config(
     enable_telegram_webhook = _parse_bool(
         os.getenv("ENABLE_TELEGRAM_WEBHOOK"), True, "ENABLE_TELEGRAM_WEBHOOK"
     )
+    daily_schedule_time = parse_schedule_time(os.getenv("DAILY_SCHEDULE_TIME"))
 
     return Config(
         bot_token=bot_token,
@@ -216,4 +247,5 @@ def load_config(
         webhook_url=raw_webhook_url,
         telegram_webhook_secret=telegram_webhook_secret,
         enable_telegram_webhook=enable_telegram_webhook,
+        daily_schedule_time=daily_schedule_time,
     )

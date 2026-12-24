@@ -178,6 +178,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="--serve açılışında Telegram webhook ve komut menüsü kaydını atlar.",
     )
+    parser.add_argument(
+        "--no-scheduler",
+        action="store_true",
+        help="--serve açılışında dahili günlük zamanlayıcıyı (DAILY_SCHEDULE_TIME) devre dışı bırakır.",
+    )
     return parser.parse_args(argv)
 
 
@@ -209,6 +214,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 host=args.host,
                 port=port,
                 register_webhook=not args.no_register_webhook,
+                enable_scheduler=not args.no_scheduler,
             )
         if args.listen:
             return run_listen_loop(config)

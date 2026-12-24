@@ -10,7 +10,7 @@ import re
 import signal
 import threading
 from collections import deque
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlsplit
@@ -199,6 +199,147 @@ class UpdateDeduplicator:
             return True
 
 
+def compute_next_scheduled_run(now_local: datetime, target_time: time) -> datetime:
+    """Verilen yerel zamana göre bir sonraki hedef çalışma anını hesaplar."""
+    tz = now_local.tzinfo
+    candidate = datetime.combine(now_local.date(), target_time, tzinfo=tz)
+    if candidate <= now_local:
+        candidate = datetime.combine(
+            now_local.date() + timedelta(days=1), target_time, tzinfo=tz
+        )
+    return candidate
+
+
+class DailyScheduler:
+    """UptimeRobot ile uyanık tutulan Render Web Service için dahili günlük zamanlayıcı."""
+
+    def __init__(
+        self,
+        config: Config,
+        coordinator: TriggerCoordinator,
+        *,
+        run_once_fn: Callable[..., int],
+        now_fn: Callable[[ZoneInfo], datetime],
+        max_sleep_seconds: float = 60.0,
+        missed_grace_seconds: float = 900.0,
+    ) -> None:
+        self._config = config
+        self._coordinator = coordinator
+        self._run_once_fn = run_once_fn
+        self._now_fn = now_fn
+        self._max_sleep_seconds = max_sleep_seconds
+        self._missed_grace_seconds = missed_grace_seconds
+        self._tz = ZoneInfo(config.timezone_name)
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        if config.daily_schedule_time is not None:
+            self._next_run: Optional[datetime] = compute_next_scheduled_run(
+                now_fn(self._tz), config.daily_schedule_time
+            )
+        else:
+            self._next_run = None
+
+    @property
+    def next_run_local(self) -> Optional[datetime]:
+        with self._lock:
+            return self._next_run
+
+    def run_pending_step(self) -> bool:
+        target_time = self._config.daily_schedule_time
+        if target_time is None:
+            return False
+
+        now_local = self._now_fn(self._tz)
+        with self._lock:
+            if self._next_run is None:
+                self._next_run = compute_next_scheduled_run(now_local, target_time)
+            if now_local < self._next_run:
+                return False
+            scheduled = self._next_run
+            next_date = max(scheduled.date(), now_local.date()) + timedelta(days=1)
+            self._next_run = datetime.combine(next_date, target_time, tzinfo=self._tz)
+
+        delay_sec = (now_local - scheduled).total_seconds()
+        if delay_sec > self._missed_grace_seconds:
+            logger.warning(
+                "Planlı günlük gönderim tolerans süresini (%.0f sn) aştığı için atlandı: %s.",
+                self._missed_grace_seconds,
+                scheduled.isoformat(),
+            )
+            return False
+
+        today_iso = scheduled.date().isoformat()
+        status = self._coordinator.try_begin(
+            "daily", None, today_iso=today_iso, dry_run=False, force=False
+        )
+        if status != "ok":
+            logger.info(
+                "Planlı günlük gönderim atlandı (durum=%s, tarih=%s).", status, today_iso
+            )
+            return False
+
+        def _worker() -> bool:
+            succeeded = False
+            try:
+                rc = self._run_once_fn(
+                    self._config, mode="daily", partner_sign=None, dry_run=False
+                )
+                succeeded = rc == 0
+                return succeeded
+            except Exception:
+                logger.exception("Planlı günlük gönderim sırasında hata oluştu.")
+                return False
+            finally:
+                self._coordinator.finish(
+                    "daily",
+                    None,
+                    today_iso=today_iso,
+                    dry_run=False,
+                    succeeded=succeeded,
+                )
+
+        self._coordinator.spawn(_worker, name="daily-schedule")
+        return True
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.run_pending_step()
+            except Exception:
+                logger.exception("Dahili günlük zamanlayıcı döngü hatası.")
+            nxt = self.next_run_local
+            if nxt is None:
+                break
+            remaining = (nxt - self._now_fn(self._tz)).total_seconds()
+            wait_sec = max(0.5, min(remaining, self._max_sleep_seconds))
+            self._stop_event.wait(timeout=wait_sec)
+
+    def start(self) -> bool:
+        target_time = self._config.daily_schedule_time
+        if target_time is None:
+            logger.info("Dahili günlük zamanlayıcı devre dışı (DAILY_SCHEDULE_TIME=off).")
+            return False
+        self._stop_event.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="daily-scheduler", daemon=True
+        )
+        self._thread.start()
+        nxt = self.next_run_local
+        logger.info(
+            "Dahili günlük zamanlayıcı başlatıldı (her gün %s %s; sonraki: %s).",
+            target_time.strftime("%H:%M"),
+            self._config.timezone_name,
+            nxt.isoformat() if nxt else "-",
+        )
+        return True
+
+    def stop(self, timeout: float = 5.0) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+
 class _BotHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -210,10 +351,12 @@ class _BotHTTPServer(ThreadingHTTPServer):
         *,
         coordinator: TriggerCoordinator,
         deduplicator: UpdateDeduplicator,
+        scheduler: DailyScheduler,
     ) -> None:
         super().__init__(server_address, handler_class)
         self.coordinator = coordinator
         self.deduplicator = deduplicator
+        self.scheduler = scheduler
 
 
 def create_http_server(
@@ -242,6 +385,12 @@ def create_http_server(
 
     coordinator = TriggerCoordinator()
     deduplicator = UpdateDeduplicator()
+    scheduler = DailyScheduler(
+        config,
+        coordinator,
+        run_once_fn=active_run_once,
+        now_fn=active_now,
+    )
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -297,6 +446,7 @@ def create_http_server(
             return parsed, None
 
         def _handle_health(self, *, head_only: bool = False) -> None:
+            nxt = scheduler.next_run_local
             self._send_json(
                 200,
                 {
@@ -305,6 +455,12 @@ def create_http_server(
                     "timezone": config.timezone_name,
                     "webhook_enabled": bool(config.enable_telegram_webhook and config.bot_token),
                     "trigger_configured": bool(config.cron_secret),
+                    "daily_schedule_time": (
+                        config.daily_schedule_time.strftime("%H:%M")
+                        if config.daily_schedule_time
+                        else None
+                    ),
+                    "next_scheduled_run": nxt.isoformat() if nxt else None,
                 },
                 head_only=head_only,
             )
@@ -502,6 +658,7 @@ def create_http_server(
         _Handler,
         coordinator=coordinator,
         deduplicator=deduplicator,
+        scheduler=scheduler,
     )
 
 
@@ -511,6 +668,7 @@ def run_web_server(
     host: str = "0.0.0.0",
     port: int = 10000,
     register_webhook: bool = True,
+    enable_scheduler: bool = True,
 ) -> int:
     """Render Web Service için HTTP sunucusunu başlatır ve düzgün kapanışı yönetir."""
     server = create_http_server(config, host=host, port=port)
@@ -532,6 +690,9 @@ def run_web_server(
             name="webhook-register",
         )
 
+    if enable_scheduler:
+        server.scheduler.start()
+
     logger.info(
         "Daily Horoscope Bot HTTP sunucusu başlatıldı (%s:%d).",
         host,
@@ -542,6 +703,7 @@ def run_web_server(
     except KeyboardInterrupt:
         logger.info("Sunucu kullanıcı tarafından durduruldu.")
     finally:
+        server.scheduler.stop(timeout=5.0)
         server.server_close()
         server.coordinator.wait_all(timeout=15.0)
     return 0

@@ -24,7 +24,7 @@ from src.bot_commands import (
     process_telegram_commands,
     process_telegram_update,
 )
-from src.config import Config, ConfigError, load_config, parse_birth_date
+from src.config import Config, ConfigError, load_config, parse_birth_date, parse_schedule_time
 from src.gemini_client import (
     build_horoscope_prompt,
     build_offline_fallback,
@@ -40,7 +40,10 @@ from src.telegram_client import (
     split_telegram_message,
 )
 from src.web import (
+    DailyScheduler,
+    TriggerCoordinator,
     build_webhook_endpoint_url,
+    compute_next_scheduled_run,
     create_http_server,
     get_effective_webhook_secret,
     register_telegram_webhook,
@@ -440,6 +443,11 @@ class RenderWebServerTests(unittest.TestCase):
                 self.assertEqual(r_health.status_code, 200)
                 self.assertEqual(r_head.status_code, 200)
                 self.assertEqual(r_health.json()["status"], "ok")
+                self.assertEqual(r_health.json()["daily_schedule_time"], "10:00")
+                self.assertEqual(
+                    r_health.json()["next_scheduled_run"],
+                    "2026-12-23T10:00:00+03:00",
+                )
                 self.assertNotIn("cron-secret-xyz", r_health.text)
                 self.assertNotIn("123:BOT", r_health.text)
 
@@ -566,6 +574,135 @@ class RenderWebServerTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             srv_thread.join(timeout=5.0)
+
+    def test_schedule_time_parser_and_next_run(self) -> None:
+        self.assertEqual(parse_schedule_time(None), time(10, 0))
+        self.assertEqual(parse_schedule_time(""), time(10, 0))
+        self.assertEqual(parse_schedule_time("08:30"), time(8, 30))
+        self.assertEqual(parse_schedule_time("9.15"), time(9, 15))
+        for off_val in ("off", "none", "false", "disabled", "0", "hayır"):
+            self.assertIsNone(parse_schedule_time(off_val))
+        with self.assertRaises(ConfigError):
+            parse_schedule_time("25:00")
+        with self.assertRaises(ConfigError):
+            parse_schedule_time("not-a-time")
+
+        base_env = {
+            "BOT_TOKEN": "123:TOKEN",
+            "CHAT_ID": "111222",
+            "GEMINI_API_KEY": "AIzaSecret",
+            "DAILY_SCHEDULE_TIME": "09:45",
+        }
+        with patch("src.config.load_dotenv", None), patch.dict(os.environ, base_env, clear=True):
+            cfg = load_config()
+        self.assertEqual(cfg.daily_schedule_time, time(9, 45))
+
+        ist = ZoneInfo("Europe/Istanbul")
+        self.assertEqual(
+            compute_next_scheduled_run(datetime(2026, 12, 24, 9, 59, tzinfo=ist), time(10, 0)),
+            datetime(2026, 12, 24, 10, 0, tzinfo=ist),
+        )
+        self.assertEqual(
+            compute_next_scheduled_run(datetime(2026, 12, 24, 10, 0, tzinfo=ist), time(10, 0)),
+            datetime(2026, 12, 25, 10, 0, tzinfo=ist),
+        )
+        self.assertEqual(
+            compute_next_scheduled_run(datetime(2026, 12, 24, 15, 30, tzinfo=ist), time(10, 0)),
+            datetime(2026, 12, 25, 10, 0, tzinfo=ist),
+        )
+
+    def test_daily_scheduler_lifecycle_and_dedup_with_trigger(self) -> None:
+        ist = ZoneInfo("Europe/Istanbul")
+        clock = {"now": datetime(2026, 12, 24, 9, 55, tzinfo=ist)}
+        calls: list[str] = []
+
+        def fake_run(_cfg: Config, *, mode: str = "daily", partner_sign: str | None = None, dry_run: bool = False) -> int:
+            calls.append(f"{mode}:{dry_run}")
+            return 0
+
+        # 1) Normal çalışma: vaktinden önce bekle, saat gelince 1 kez çalış, yarına ilerle
+        cfg = Config(
+            bot_token="123:BOT",
+            chat_ids=["12345"],
+            gemini_api_key="AIzaTest",
+            timezone_name="Europe/Istanbul",
+            daily_schedule_time=time(10, 0),
+        )
+        coord = TriggerCoordinator()
+        sched = DailyScheduler(
+            cfg,
+            coord,
+            run_once_fn=fake_run,
+            now_fn=lambda _tz: clock["now"],
+        )
+        self.assertEqual(sched.next_run_local, datetime(2026, 12, 24, 10, 0, tzinfo=ist))
+        self.assertFalse(sched.run_pending_step())
+        self.assertEqual(calls, [])
+
+        clock["now"] = datetime(2026, 12, 24, 10, 0, 5, tzinfo=ist)
+        self.assertTrue(sched.run_pending_step())
+        coord.wait_all(timeout=5.0)
+        self.assertEqual(calls, ["daily:False"])
+        self.assertEqual(sched.next_run_local, datetime(2026, 12, 25, 10, 0, tzinfo=ist))
+        self.assertFalse(sched.run_pending_step())
+
+        # Scheduler gönderdikten sonra aynı gün /trigger çağrısı already_sent_today dönmeli
+        self.assertEqual(
+            coord.try_begin("daily", None, today_iso="2026-12-24", dry_run=False, force=False),
+            "already_sent_today",
+        )
+
+        # 2) /trigger zaten göndermişse scheduler çift gönderim yapmamalı
+        clock2 = {"now": datetime(2026, 12, 24, 9, 50, tzinfo=ist)}
+        calls2: list[str] = []
+        coord2 = TriggerCoordinator()
+        sched2 = DailyScheduler(
+            cfg,
+            coord2,
+            run_once_fn=lambda _c, mode="daily", **_kw: (calls2.append(mode), 0)[1],
+            now_fn=lambda _tz: clock2["now"],
+        )
+        self.assertEqual(
+            coord2.try_begin("daily", None, today_iso="2026-12-24", dry_run=False, force=False),
+            "ok",
+        )
+        coord2.finish("daily", None, today_iso="2026-12-24", dry_run=False, succeeded=True)
+        clock2["now"] = datetime(2026, 12, 24, 10, 1, tzinfo=ist)
+        self.assertFalse(sched2.run_pending_step())
+        self.assertEqual(calls2, [])
+
+        # 3) Tolerans süresini (>15 dk) aşan gecikmede gönderimi atlayıp yarına ilerlemeli
+        clock3 = {"now": datetime(2026, 12, 24, 9, 0, tzinfo=ist)}
+        calls3: list[str] = []
+        sched3 = DailyScheduler(
+            cfg,
+            TriggerCoordinator(),
+            run_once_fn=lambda _c, mode="daily", **_kw: (calls3.append(mode), 0)[1],
+            now_fn=lambda _tz: clock3["now"],
+            missed_grace_seconds=900.0,
+        )
+        clock3["now"] = datetime(2026, 12, 24, 10, 20, tzinfo=ist)
+        self.assertFalse(sched3.run_pending_step())
+        self.assertEqual(calls3, [])
+        self.assertEqual(sched3.next_run_local, datetime(2026, 12, 25, 10, 0, tzinfo=ist))
+
+        # 4) Devre dışı (DAILY_SCHEDULE_TIME=off)
+        cfg_off = Config(
+            bot_token="123:BOT",
+            chat_ids=["12345"],
+            gemini_api_key="AIzaTest",
+            timezone_name="Europe/Istanbul",
+            daily_schedule_time=None,
+        )
+        sched_off = DailyScheduler(
+            cfg_off,
+            TriggerCoordinator(),
+            run_once_fn=fake_run,
+            now_fn=lambda _tz: clock["now"],
+        )
+        self.assertIsNone(sched_off.next_run_local)
+        self.assertFalse(sched_off.start())
+        self.assertFalse(sched_off.run_pending_step())
 
 
 if __name__ == "__main__":

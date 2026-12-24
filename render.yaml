@@ -32,6 +32,8 @@ services:
         value: dengeli
       - key: TIMEZONE
         value: Europe/Istanbul
+      - key: DAILY_SCHEDULE_TIME
+        value: "10:00"
       - key: SHOW_CHART_SUMMARY
         value: "true"
       - key: SHOW_FOOTER
